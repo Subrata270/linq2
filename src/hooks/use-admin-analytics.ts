@@ -1,9 +1,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useQuery } from "@tanstack/react-query";
-import { eachDayOfInterval, format, parseISO, startOfDay, subDays } from "date-fns";
+import { eachDayOfInterval, format, isWithinInterval, parseISO, startOfDay } from "date-fns";
+import type { AnalyticsDateRange } from "@/lib/admin-analytics-date-range";
 import { supabase } from "@/lib/supabase";
 
-export type AdminAnalyticsMetrics = {
+export type AdminKpiMetrics = {
   totalUsers: number;
   activeUsers: number;
   totalRides: number;
@@ -11,6 +12,8 @@ export type AdminAnalyticsMetrics = {
   completedRides: number;
   cancelledRides: number;
   rideCompletionRate: number;
+  averageRidesPerUser: number;
+  monthlyActiveUsers: number;
 };
 
 export type DailyRegistration = {
@@ -34,36 +37,33 @@ export type RouteStat = {
   count: number;
 };
 
+export type LocationStat = {
+  location: string;
+  count: number;
+};
+
 export type HourlyUsage = {
   hour: string;
   count: number;
 };
 
-export type AdminAnalyticsData = {
-  metrics: AdminAnalyticsMetrics;
-  dailyRegistrations: DailyRegistration[];
-  userGrowthTrend: UserGrowthPoint[];
-  rideStatistics: RideStatPoint[];
-  topRoutes: RouteStat[];
-  peakUsageHours: HourlyUsage[];
-};
-
-const TREND_DAYS = 30;
 const TOP_ROUTES_LIMIT = 8;
+const TOP_LOCATIONS_LIMIT = 10;
 
-async function countTable(
-  table: string,
-  filters?: { column: string; value: unknown }[],
-): Promise<number> {
-  let request = (supabase as any).from(table).select("*", { count: "exact", head: true });
+function profilesInRangeQuery(dateRange: AnalyticsDateRange, select: string) {
+  return (supabase as any)
+    .from("profiles")
+    .select(select)
+    .gte("created_at", dateRange.start.toISOString())
+    .lte("created_at", dateRange.end.toISOString());
+}
 
-  for (const filter of filters ?? []) {
-    request = request.eq(filter.column, filter.value);
-  }
-
-  const { count, error } = await request;
-  if (error) throw error;
-  return count ?? 0;
+function ridesInRangeQuery(dateRange: AnalyticsDateRange, select: string) {
+  return (supabase as any)
+    .from("ride_posts")
+    .select(select)
+    .gte("created_at", dateRange.start.toISOString())
+    .lte("created_at", dateRange.end.toISOString());
 }
 
 function buildDailyRegistrations(
@@ -90,13 +90,8 @@ function buildUserGrowthTrend(
   profiles: { created_at: string | null }[],
   days: Date[],
 ): UserGrowthPoint[] {
-  const registrationsBeforeWindow = profiles.filter((profile) => {
-    if (!profile.created_at) return false;
-    return parseISO(profile.created_at) < days[0];
-  }).length;
-
   const daily = buildDailyRegistrations(profiles, days);
-  let cumulative = registrationsBeforeWindow;
+  let cumulative = 0;
 
   return daily.map((point) => {
     cumulative += point.count;
@@ -122,6 +117,20 @@ function buildTopRoutes(
     .map(([route, count]) => ({ route, count }));
 }
 
+function buildTopLocations(rides: { pickup_location: string | null }[]): LocationStat[] {
+  const counts = new Map<string, number>();
+
+  for (const ride of rides) {
+    const location = ride.pickup_location?.trim() || "Unknown";
+    counts.set(location, (counts.get(location) ?? 0) + 1);
+  }
+
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, TOP_LOCATIONS_LIMIT)
+    .map(([location, count]) => ({ location, count }));
+}
+
 function buildPeakUsageHours(rides: { created_at: string | null }[]): HourlyUsage[] {
   const hours = Array.from({ length: 24 }, (_, hour) => ({
     hour: `${hour.toString().padStart(2, "0")}:00`,
@@ -136,81 +145,165 @@ function buildPeakUsageHours(rides: { created_at: string | null }[]): HourlyUsag
   return hours;
 }
 
-async function fetchAdminAnalytics(): Promise<AdminAnalyticsData> {
-  const end = startOfDay(new Date());
-  const start = subDays(end, TREND_DAYS - 1);
-  const trendDays = eachDayOfInterval({ start, end });
+function getTrendDays(dateRange: AnalyticsDateRange): Date[] {
+  return eachDayOfInterval({
+    start: startOfDay(dateRange.start),
+    end: startOfDay(dateRange.end),
+  });
+}
 
-  const [
+async function fetchAdminKpiMetrics(dateRange: AnalyticsDateRange): Promise<AdminKpiMetrics> {
+  const [profilesResult, ridesResult] = await Promise.all([
+    profilesInRangeQuery(dateRange, "created_at, is_active, id, active_days"),
+    ridesInRangeQuery(dateRange, "status, owner_id, created_at"),
+  ]);
+
+  if (profilesResult.error) throw profilesResult.error;
+  if (ridesResult.error) throw ridesResult.error;
+
+  const profiles = profilesResult.data ?? [];
+  const rides = ridesResult.data ?? [];
+
+  const totalUsers = profiles.length;
+  const activeUsers = profiles.filter((profile) => profile.is_active).length;
+  const totalRides = rides.length;
+  const activeRides = rides.filter((ride) => ride.status === "active").length;
+  const completedRides = rides.filter((ride) => ride.status === "completed").length;
+  const cancelledRides = rides.filter((ride) => ride.status === "cancelled").length;
+  const rideCompletionRate =
+    totalRides > 0 ? Math.round((completedRides / totalRides) * 1000) / 10 : 0;
+  const averageRidesPerUser =
+    totalUsers > 0 ? Math.round((totalRides / totalUsers) * 10) / 10 : 0;
+
+  const activeUserIds = new Set<string>();
+
+  for (const profile of profiles) {
+    if (!profile.is_active) continue;
+
+    const activeDays = (profile.active_days ?? []) as string[];
+    const activeInRange = activeDays.some((day) => {
+      try {
+        return isWithinInterval(parseISO(day), {
+          start: dateRange.start,
+          end: dateRange.end,
+        });
+      } catch {
+        return false;
+      }
+    });
+
+    if (activeInRange) {
+      activeUserIds.add(profile.id);
+    }
+  }
+
+  for (const ride of rides) {
+    if (ride.owner_id) {
+      activeUserIds.add(ride.owner_id);
+    }
+  }
+
+  return {
     totalUsers,
     activeUsers,
     totalRides,
     activeRides,
     completedRides,
     cancelledRides,
-    profilesResult,
-    trendProfilesResult,
-    ridesResult,
-  ] = await Promise.all([
-    countTable("profiles"),
-    countTable("profiles", [{ column: "is_active", value: true }]),
-    countTable("ride_posts"),
-    countTable("ride_posts", [{ column: "status", value: "active" }]),
-    countTable("ride_posts", [{ column: "status", value: "completed" }]),
-    countTable("ride_posts", [{ column: "status", value: "cancelled" }]),
-    supabase.from("profiles").select("created_at"),
-    supabase
-      .from("profiles")
-      .select("created_at")
-      .gte("created_at", start.toISOString()),
-    supabase.from("ride_posts").select("pickup_location, drop_location, created_at, status"),
-  ]);
-
-  if (profilesResult.error) throw profilesResult.error;
-  if (trendProfilesResult.error) throw trendProfilesResult.error;
-  if (ridesResult.error) throw ridesResult.error;
-
-  const allProfiles = profilesResult.data ?? [];
-  const trendProfiles = trendProfilesResult.data ?? [];
-  const rides = ridesResult.data ?? [];
-
-  const rideCompletionRate =
-    totalRides > 0 ? Math.round((completedRides / totalRides) * 1000) / 10 : 0;
-
-  return {
-    metrics: {
-      totalUsers,
-      activeUsers,
-      totalRides,
-      activeRides,
-      completedRides,
-      cancelledRides,
-      rideCompletionRate,
-    },
-    dailyRegistrations: buildDailyRegistrations(trendProfiles, trendDays),
-    userGrowthTrend: buildUserGrowthTrend(allProfiles, trendDays),
-    rideStatistics: [
-      { status: "Active", count: activeRides, fill: "var(--chart-1)" },
-      { status: "Completed", count: completedRides, fill: "var(--chart-2)" },
-      { status: "Cancelled", count: cancelledRides, fill: "var(--chart-3)" },
-    ],
-    topRoutes: buildTopRoutes(rides),
-    peakUsageHours: buildPeakUsageHours(rides),
+    rideCompletionRate,
+    averageRidesPerUser,
+    monthlyActiveUsers: activeUserIds.size,
   };
 }
 
-export function useAdminAnalytics() {
-  const query = useQuery({
-    queryKey: ["admin", "analytics"],
-    queryFn: fetchAdminAnalytics,
+export function useAdminKpiMetrics(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "metrics", dateRange.startKey, dateRange.endKey],
+    queryFn: () => fetchAdminKpiMetrics(dateRange),
     staleTime: 1000 * 60 * 2,
   });
+}
 
-  return {
-    data: query.data,
-    isLoading: query.isLoading,
-    isError: query.isError,
-    error: query.error,
-    refetch: query.refetch,
-  };
+export function useDailyRegistrations(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "daily-registrations", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await profilesInRangeQuery(dateRange, "created_at");
+      if (error) throw error;
+      return buildDailyRegistrations(data ?? [], getTrendDays(dateRange));
+    },
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useUserGrowth(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "user-growth", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await profilesInRangeQuery(dateRange, "created_at");
+      if (error) throw error;
+      return buildUserGrowthTrend(data ?? [], getTrendDays(dateRange));
+    },
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useRideStatistics(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "ride-statistics", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await ridesInRangeQuery(dateRange, "status");
+      if (error) throw error;
+      const rides = data ?? [];
+      const activeRides = rides.filter((ride) => ride.status === "active").length;
+      const completedRides = rides.filter((ride) => ride.status === "completed").length;
+      const cancelledRides = rides.filter((ride) => ride.status === "cancelled").length;
+
+      return [
+        { status: "Active", count: activeRides, fill: "var(--chart-1)" },
+        { status: "Completed", count: completedRides, fill: "var(--chart-2)" },
+        { status: "Cancelled", count: cancelledRides, fill: "var(--chart-3)" },
+      ] satisfies RideStatPoint[];
+    },
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useActiveRoutes(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "active-routes", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await ridesInRangeQuery(
+        dateRange,
+        "pickup_location, drop_location",
+      );
+      if (error) throw error;
+      return buildTopRoutes(data ?? []);
+    },
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useTopLocations(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "top-locations", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await ridesInRangeQuery(dateRange, "pickup_location");
+      if (error) throw error;
+      return buildTopLocations(data ?? []);
+    },
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function usePeakHours(dateRange: AnalyticsDateRange) {
+  return useQuery({
+    queryKey: ["admin", "peak-hours", dateRange.startKey, dateRange.endKey],
+    queryFn: async () => {
+      const { data, error } = await ridesInRangeQuery(dateRange, "created_at");
+      if (error) throw error;
+      return buildPeakUsageHours(data ?? []);
+    },
+    staleTime: 1000 * 60 * 2,
+  });
 }
