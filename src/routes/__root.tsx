@@ -1,9 +1,10 @@
-import { Outlet, Link, createRootRoute, HeadContent, Scripts } from "@tanstack/react-router";
+import { Outlet, Link, createRootRoute } from "@tanstack/react-router";
 import { ThemeProvider } from "@/lib/theme";
 import { StoreProvider } from "@/lib/store";
 import { AuthProvider } from "@/lib/auth-provider";
 import { QueryProvider } from "@/lib/query-provider";
 import { TopNav } from "@/components/top-nav";
+import { LinqAssist } from "@/components/chatbot/LinqAssist";
 
 import appCss from "../styles.css?url";
 
@@ -40,9 +41,24 @@ function RootComponent() {
       <QueryProvider>
         <AuthProvider>
           <StoreProvider>
-            <div className="min-h-screen bg-background">
+            <div className="min-h-screen bg-background relative">
               <TopNav />
-              <Outlet />
+              
+              {/* Development Routing Toolbar for Local Testing */}
+              <div className="fixed bottom-2 left-2 z-50 bg-slate-900/90 text-white text-[10px] p-2 rounded-md flex gap-2 border border-slate-700">
+                <span className="font-bold text-emerald-400">DEV NAVIGATION:</span>
+                <Link to="/" className="hover:underline">Home</Link> |
+                <Link to="/pricing" className="hover:underline">Pricing</Link> |
+                <Link to="/trips" className="hover:underline">Trips</Link> |
+                <Link to="/career" className="hover:underline">Career</Link>
+              </div>
+
+              <main>
+                <Outlet />
+              </main>
+
+              {/* Floating Support Automation Widget */}
+              <LinqAssist />
             </div>
           </StoreProvider>
         </AuthProvider>
