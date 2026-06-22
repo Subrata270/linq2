@@ -34,6 +34,8 @@ export type Profile = {
   hotspot_type?: "college" | "office" | "";
   hotspot_area?: string;
   college_office_name?: string;
+  role?: string;
+  is_active?: boolean;
 };
 
 export function useProfile() {
