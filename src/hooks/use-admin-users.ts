@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
+import type { VerificationFilter } from "@/lib/admin-verification";
 
 export type AdminUser = {
   id: string;
@@ -16,18 +17,38 @@ export type AdminUser = {
 export type AdminUsersFilters = {
   search: string;
   status: "all" | "active" | "inactive";
+  verification: VerificationFilter;
   page: number;
   pageSize: number;
 };
 
 const USER_SELECT = "id, name, email, phone, plan, role, is_active, created_at";
 
+function applyVerificationFilter(
+  request: any,
+  verification: VerificationFilter,
+): any {
+  if (verification === "verified") {
+    return request
+      .not("email", "is", null)
+      .not("phone", "is", null)
+      .neq("email", "")
+      .neq("phone", "");
+  }
+
+  if (verification === "pending") {
+    return request.or("email.is.null,phone.is.null,email.eq.,phone.eq.");
+  }
+
+  return request;
+}
+
 export function useAdminUsers(filters: AdminUsersFilters) {
   const queryClient = useQueryClient();
-  const { search, status, page, pageSize } = filters;
+  const { search, status, verification, page, pageSize } = filters;
 
   const query = useQuery({
-    queryKey: ["admin", "users", search, status, page, pageSize],
+    queryKey: ["admin", "users", search, status, verification, page, pageSize],
     queryFn: async () => {
       const from = (page - 1) * pageSize;
       const to = from + pageSize - 1;
@@ -50,6 +71,8 @@ export function useAdminUsers(filters: AdminUsersFilters) {
       } else if (status === "inactive") {
         request = request.eq("is_active", false);
       }
+
+      request = applyVerificationFilter(request, verification);
 
       const { data, error, count } = await request;
 
